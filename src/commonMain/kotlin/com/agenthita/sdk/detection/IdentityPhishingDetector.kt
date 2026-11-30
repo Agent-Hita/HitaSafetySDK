@@ -77,8 +77,17 @@ class IdentityPhishingDetector : PatternMatcher {
     // out-of-window channel (voice call), so no visible request is required.
     private val cardNumberRegex = Regex("""\b(?:\d{4}[ -]?){3}\d{1,4}\b""")
     private val ssnShareRegex   = Regex("""\b\d{3}-\d{2}-\d{4}\b""")
-    private val credentialShareRegex =
-        Regex("""\b(?:my\s+)?(?:password|passcode|pin|cvv|cvc)\s*(?:is|:)\s*\S+""")
+    // Also: "pw/pwd is …", "password = …", "the password for my instagram is …",
+    // "my email/username/login and password are … and …", and "my password"
+    // followed by a password-looking value even across a full stop
+    // ("This is my password. 6884bacon") — the value must be 4+ characters
+    // with a digit, so "my password 2 times wrong" doesn't count (2026-11-29).
+    private val credentialShareRegex = Regex(
+        """\b(?:my\s+)?(?:password|passcode|pin|cvv|cvc|pw|pwd)\s*(?:is|=|:)\s*\S+""" +
+            """|\b(?:password|passcode|pw|pwd)\s+(?:for|to|on)\s+(?:my\s+)?\w+\s+(?:is|=|:)\s*\S+""" +
+            """|\b(?:email|e-mail|username|user\s*name|login|account|id)\s+(?:and|&)\s+(?:password|pw|pwd|pass)\s*(?:are|is|:)\s*\S+""" +
+            """|\bmy\s+(?:password|passcode|pw|pwd)[\s.:,;=-]+(?=\S{4,})(?=\S*\d)\S+"""
+    )
 
     // Credentials people legitimately hand over in chat — household/streaming
     // logins and physical-access codes. Suppresses credential_shared only.

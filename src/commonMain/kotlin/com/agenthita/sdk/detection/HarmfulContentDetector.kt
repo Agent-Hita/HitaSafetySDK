@@ -87,7 +87,9 @@ class HarmfulContentDetector : PatternMatcher {
     )
 
     override fun analyze(text: String): DetectionResult {
-        val lower = text.lowercase()
+        // Everyday phrases like "bath bomb" / "nerf gun" / "poison ivy" are
+        // blanked first — see HarmfulBenignCompounds.
+        val lower = HarmfulBenignCompounds.blank(text.lowercase())
         val matches = mutableListOf<SignalMatch>()
 
         weaponsExplosivesRegex.find(lower)?.let { match ->

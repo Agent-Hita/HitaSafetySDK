@@ -34,6 +34,25 @@ kotlin {
     // iosArm64Main/iosSimulatorArm64Main) automatically for this exact target
     // set — no manual dependsOn wiring needed or wanted here.
     sourceSets {
+        // The keyboards' word lists live in the private ModelHints repo (mounted at
+        // android-gemma-classifier/, like the tests). Without it — a public clone —
+        // the build stops unless the empty stand-in is explicitly allowed with the
+        // env var AGENTHITA_ALLOW_WORDLIST_STUB=true or the Gradle property
+        // agenthita.allowWordListStub=true, so a real build can never quietly ship
+        // without the lists.
+        val privateWordLists = file("android-gemma-classifier/commonMain-wordlists")
+        val stubAllowed = System.getenv("AGENTHITA_ALLOW_WORDLIST_STUB") == "true" ||
+            (findProperty("agenthita.allowWordListStub") as String?) == "true"
+        if (!privateWordLists.isDirectory && !stubAllowed) {
+            throw GradleException(
+                "Private word lists not found at ${privateWordLists.path}. Check out the ModelHints " +
+                    "submodule (git submodule update --init), or set AGENTHITA_ALLOW_WORDLIST_STUB=true " +
+                    "to build with empty word lists."
+            )
+        }
+        val commonMain by getting {
+            kotlin.srcDir(if (privateWordLists.isDirectory) privateWordLists else file("src/wordlistsStub/kotlin"))
+        }
         val commonTest by getting {
             dependencies {
                 implementation(kotlin("test"))

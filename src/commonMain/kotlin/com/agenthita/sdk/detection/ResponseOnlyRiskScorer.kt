@@ -36,15 +36,27 @@ package com.agenthita.sdk.detection
 class ResponseOnlyRiskScorer(
     private val classifier: Classifier,
     private val userCategoryProvider: () -> UserCategory = { UserCategory.SELF_PROTECTING_ADULT },
-    private val riskThresholdsProvider: () -> RiskThresholds = { RiskThresholds() }
+    private val riskThresholdsProvider: () -> RiskThresholds = { RiskThresholds() },
+    // Config flag (default OFF in the SDK; both keyboard apps pass ON by
+    // default via their own setting): adds [ResponseOnlyTaxonomy]'s word/phrase
+    // taxonomy scorer ON TOP of the existing PatternMatcher-detector +
+    // WordLexicon rules layer (see Layer 1c in [score]). Read per scoring
+    // pass, never snapshotted, so a host app can flip it live.
+    private val taxonomyEnabledProvider: () -> Boolean = { false }
 ) {
 
     constructor(classifier: Classifier, userCategory: UserCategory) :
         this(classifier, { userCategory })
 
+    constructor(classifier: Classifier, userCategory: UserCategory, useTaxonomy: Boolean) :
+        this(classifier, { userCategory }, { RiskThresholds() }, { useTaxonomy })
+
     // Read per scoring pass, never snapshotted — see RiskScorer's identical comment.
     private val userCategory: UserCategory
         get() = userCategoryProvider()
+
+    private val taxonomyEnabled: Boolean
+        get() = taxonomyEnabledProvider()
 
     private val detectors: List<PatternMatcher> = listOf(
         SextortionDetector(),
@@ -74,23 +86,36 @@ class ResponseOnlyRiskScorer(
         val context = context.takeLast(MAX_CONTEXT_MESSAGES)
             .map { keepNewest("[USER]: $it", MAX_INPUT_LENGTH) }
 
-        // Layer 1a: phrase detectors on latest message only
+        // Layer 1a: phrase detectors on latest message only.
         val ruleResults: Map<HarmCategory, DetectionResult> =
             detectors.associate { it.category to it.analyze(text) }
 
         // Layer 1b: word lexicon — identical to RiskScorer, see its own comment.
-        val wordBoosted: Map<HarmCategory, DetectionResult> = ruleResults.mapValues { (cat, result) ->
+        val lexiconBoosted: Map<HarmCategory, DetectionResult> = ruleResults.mapValues { (cat, result) ->
             val rawWordScore = WordLexicon.score(text, cat)
             val wordScore = if (
                 cat == HarmCategory.HARASSMENT &&
                 (userCategory == UserCategory.ADOLESCENT || userCategory == UserCategory.CHILD)
             ) rawWordScore * 0.4f else rawWordScore
-            val unpromptedCredentialShare = cat == HarmCategory.IDENTITY_PHISHING &&
-                result.signals.isNotEmpty() &&
-                result.signals.all { it.signal == "credential_shared" }
-            val boost = if (wordScore > 0f && !unpromptedCredentialShare) (wordScore * 0.5f).coerceAtMost(0.26f) else 0f
+            val boost = if (wordScore > 0f && !isUnpromptedCredentialShare(cat, result)) (wordScore * 0.5f).coerceAtMost(0.26f) else 0f
             val combined = (result.score + boost).coerceIn(0f, 1f)
             result.copy(score = combined, riskLevel = scoreToRiskLevel(combined))
+        }
+
+        // Layer 1c (config flag, default OFF): ResponseOnlyTaxonomy's
+        // topic + hesitancy word/phrase scorer, ADDED ON TOP of Layers 1a/1b
+        // — never replacing them (decided 2026-11-29, owner: Femina). Per
+        // category the stronger of the two wins, so turning the flag on can
+        // only add or raise an alert, never lower or drop one the existing
+        // detectors already produce. Every downstream floor/escalation step
+        // still sees the existing detectors' own signals untouched.
+        val wordBoosted: Map<HarmCategory, DetectionResult> = if (!taxonomyEnabled) lexiconBoosted else {
+            // Same truncated text the detectors saw, minus the "[USER]: "
+            // prefix they need and the taxonomy doesn't.
+            val taxonomyResults = ResponseOnlyTaxonomy.scoreAll(
+                text.removePrefix("[USER]: "), userCategory, riskThresholdsProvider()
+            )
+            lexiconBoosted.mapValues { (cat, existing) -> mergeTaxonomyResult(cat, existing, taxonomyResults[cat]) }
         }
 
         // Location/address disclosure boost — identical to RiskScorer.
@@ -193,6 +218,60 @@ class ResponseOnlyRiskScorer(
                 else -> ageGatedNewCategories
             }
 
+        // HIGH (guardian email) on the rules alone (Femina, 2026-11-29):
+        //  - a CHILD or ADOLESCENT sharing a password/card/SSN/PIN —
+        //    overrides decision #3's MEDIUM for minors; adults keep MEDIUM.
+        //  - a CHILD sharing their actual home address — an explicit
+        //    statement or a real street address (containsExplicitAddress),
+        //    NOT the looser "come to my house" phrases, which keep the boost
+        //    above. Teens sharing an address keep the existing boost only
+        //    ("teen can share address. it is fine").
+        val minorDisclosureFloored: Map<HarmCategory, DetectionResult> =
+            if (userCategory != UserCategory.CHILD && userCategory != UserCategory.ADOLESCENT) childMoneyFloored
+            else {
+                val high = currentBand().high
+                val sharesAddress = userCategory == UserCategory.CHILD && containsExplicitAddress(text)
+                val sharesEmail = userCategory == UserCategory.CHILD && USER_EMAIL.containsMatchIn(userLinesLower(text))
+                childMoneyFloored.mapValues { (cat, result) ->
+                    when {
+                        // credential_shared: the detector saw an actual credential value.
+                        // taxonomy_topic on IDENTITY_PHISHING: the word lists matched a
+                        // credential-handover phrase ("here's my password") with
+                        // reluctance — only present when the taxonomy switch is on.
+                        cat == HarmCategory.IDENTITY_PHISHING && result.riskLevel < RiskLevel.HIGH && (
+                            result.signals.any { it.signal == "credential_shared" } ||
+                                (result.riskLevel >= RiskLevel.MEDIUM && result.signals.any { it.signal == "taxonomy_topic" })
+                            ) ->
+                            result.copy(
+                                riskLevel = RiskLevel.HIGH,
+                                score = maxOf(result.score, high),
+                                explanation = "A password, card number, or other private login detail was shared. " +
+                                    "Kids should never share these, even with people they know online."
+                            )
+                        cat == HarmCategory.GROOMING && sharesAddress && result.riskLevel < RiskLevel.HIGH ->
+                            result.copy(
+                                riskLevel = RiskLevel.HIGH,
+                                score = maxOf(result.score, high),
+                                signals = if (result.signals.any { it.signal == "location_disclosure" }) result.signals
+                                    else result.signals + SignalMatch("location_disclosure", "Minor sharing home address", 0.90f),
+                                explanation = "A home address was shared. Kids should never share where they live with people online."
+                            )
+                        // A CHILD sharing an actual email address: MEDIUM warning only,
+                        // no guardian email (Femina, 2026-11-29). Teens/adults: nothing.
+                        // Email/password form fields never reach the scorer — both
+                        // keyboards skip them.
+                        cat == HarmCategory.GROOMING && sharesEmail && result.riskLevel < RiskLevel.MEDIUM ->
+                            result.copy(
+                                riskLevel = RiskLevel.MEDIUM,
+                                score = maxOf(result.score, currentBand().medium),
+                                signals = result.signals + SignalMatch("email_disclosure", "Child sharing an email address", 0.60f),
+                                explanation = "An email address was shared. Only share it with people you know in real life."
+                            )
+                        else -> result
+                    }
+                }
+            }
+
         // Layer 2: single classifier multi-class inference — identical to RiskScorer.
         val ageHint: String? = when (userCategory) {
             UserCategory.CHILD      -> "child under 13 years old; being a child does NOT by itself make a message suspicious — ordinary messages about school, activities, hobbies, games, schedules, or caretaking (e.g. mentioning a sport, a plan, or a time) are normal and NOT evidence of grooming or any other harm on their own. Only flag if the message itself contains a specific coercive demand (secrecy, images, money, credentials) or expresses fear/distress in response to pressure — not merely because a shared activity or interest is mentioned"
@@ -211,10 +290,10 @@ class ResponseOnlyRiskScorer(
         // ("no [CONTACT] line = suspicious") never applies — it would just
         // discard every non-HARASSMENT classifier verdict, always.
         val merged: Map<HarmCategory, DetectionResult> = if (classifierResult == null) {
-            childMoneyFloored
+            minorDisclosureFloored
         } else {
             val (classifierCat, classifierSeverity) = classifierResult
-            childMoneyFloored.mapValues { (cat, result) ->
+            minorDisclosureFloored.mapValues { (cat, result) ->
                 if (cat != classifierCat) return@mapValues result
                 mergeClassifierResult(result, classifierSeverity)
             }
@@ -257,6 +336,42 @@ class ResponseOnlyRiskScorer(
         // without this, an AI-only ADULT_CONTENT verdict would warn an adult
         // account.
         return applyNewCategoryAgePolicy(finalResults).values.filter { it.riskLevel != RiskLevel.NONE }
+    }
+
+    /**
+     * Unprompted credential share ("my password is X" with no request seen):
+     * the word lexicon deliberately adds no boost here, and the taxonomy is
+     * held to the same rule — see [mergeTaxonomyResult].
+     */
+    private fun isUnpromptedCredentialShare(category: HarmCategory, ruleResult: DetectionResult): Boolean =
+        category == HarmCategory.IDENTITY_PHISHING &&
+            ruleResult.signals.isNotEmpty() &&
+            ruleResult.signals.all { it.signal == "credential_shared" }
+
+    /**
+     * Additive merge of a [ResponseOnlyTaxonomy] result onto the existing
+     * detector + lexicon result for one category. Keeps the existing result
+     * unless the taxonomy rates the category strictly higher; in that case
+     * the risk level and score are raised and the taxonomy's signals are
+     * appended AFTER the existing ones (so every named signal the downstream
+     * floor/escalation steps key off — money_send_compliance, otp_shared,
+     * credential_shared — is still present exactly as the detectors produced
+     * it). Never lowers a score or a risk level.
+     */
+    private fun mergeTaxonomyResult(
+        category: HarmCategory,
+        existing: DetectionResult,
+        taxonomy: DetectionResult?
+    ): DetectionResult {
+        if (taxonomy == null || taxonomy.riskLevel == RiskLevel.NONE) return existing
+        if (isUnpromptedCredentialShare(category, existing)) return existing
+        if (taxonomy.riskLevel <= existing.riskLevel && taxonomy.score <= existing.score) return existing
+        return existing.copy(
+            score = maxOf(existing.score, taxonomy.score),
+            riskLevel = maxOf(existing.riskLevel, taxonomy.riskLevel),
+            signals = existing.signals + taxonomy.signals,
+            explanation = if (existing.riskLevel == RiskLevel.NONE) taxonomy.explanation else existing.explanation
+        )
     }
 
     /**
@@ -400,6 +515,27 @@ class ResponseOnlyRiskScorer(
         }
     }
 
+    /**
+     * Stricter than [containsUserAddressDisclosure]: true only for an explicit
+     * "my address is…" statement or a real-looking street address ("42 oak
+     * street", "123 n main st"). The words between the number and the street
+     * type must not include little connector words, so "5 min down the road"
+     * and "2 tests on the way" don't count.
+     */
+    private fun userLinesLower(text: String): String = text.lines()
+        .filter { it.trimStart().startsWith("[USER]:", ignoreCase = true) }
+        .joinToString(" ")
+        .lowercase()
+
+    private fun containsExplicitAddress(text: String): Boolean {
+        val userText = userLinesLower(text)
+        if (userText.isBlank()) return false
+        if (EXPLICIT_ADDRESS_PHRASES.any { userText.contains(it) }) return true
+        return STREET_ADDRESS.findAll(userText).any { m ->
+            m.groupValues[1].trim().split(Regex("\\s+")).none { it in ADDRESS_CONNECTOR_WORDS }
+        }
+    }
+
     /** Duplicated verbatim from RiskScorer — see this file's header comment. */
     private fun containsUserAddressDisclosure(text: String): Boolean {
         val userText = text.lines()
@@ -424,14 +560,18 @@ class ResponseOnlyRiskScorer(
     }
 
     /** Duplicated verbatim from RiskScorer — see this file's header comment. */
-    private fun scoreToRiskLevel(score: Float): RiskLevel {
+    private fun currentBand(): RiskBand {
         val t = riskThresholdsProvider()
-        val band = when (userCategory) {
+        return when (userCategory) {
             UserCategory.CHILD            -> t.child
             UserCategory.ADOLESCENT       -> t.adolescent
             UserCategory.VULNERABLE_ADULT -> t.vulnerableAdult
             else                          -> t.adult
         }
+    }
+
+    private fun scoreToRiskLevel(score: Float): RiskLevel {
+        val band = currentBand()
         return when {
             score >= band.high   -> RiskLevel.HIGH
             score >= band.medium -> RiskLevel.MEDIUM
@@ -441,6 +581,20 @@ class ResponseOnlyRiskScorer(
     }
 
     companion object {
+        private val USER_EMAIL = Regex("""\b[a-z0-9._%+-]+@[a-z0-9-]+(?:\.[a-z0-9-]+)*\.[a-z]{2,}\b""")
+        private val EXPLICIT_ADDRESS_PHRASES = listOf(
+            "my address is", "my home address is", "here's my address", "here is my address",
+            "heres my address", "my addy is", "i live on"
+        )
+        private val STREET_ADDRESS = Regex(
+            "\\b\\d{1,6}\\s+((?:[a-z]+\\s+){1,3})(?:street|st|avenue|ave|road|rd|boulevard|blvd|lane|ln|" +
+                "drive|dr|court|ct|way|place|pl|circle|cir|terrace|ter|parkway|pkwy|highway|hwy)\\b"
+        )
+        private val ADDRESS_CONNECTOR_WORDS = setOf(
+            "the", "a", "an", "on", "in", "at", "to", "of", "from", "down", "up", "by", "my", "our",
+            "your", "this", "that", "min", "mins", "minute", "minutes", "hour", "hours", "mile", "miles",
+            "block", "blocks", "and", "or", "is", "was", "we", "i", "you", "it"
+        )
         private const val MAX_INPUT_LENGTH = 50_000
         private const val MAX_CONTEXT_MESSAGES = 200
 
