@@ -159,12 +159,37 @@ class FinancialScamDetector : PatternMatcher {
         "transfer", "transferred", "transferring",
         "venmo", "zelle"
     )
-    private val moneyComplianceNouns = listOf("money", "cash", "funds", "gift card", "giftcard")
+    // Plain words, plus dollar amounts ("$500", "200 bucks") as regex fragments
+    // (2026-11-30).
+    private val moneyComplianceNouns = listOf(
+        "money", "cash", "funds", "gift card", "giftcard",
+        "\\$\\s?\\d[\\d,]*", "\\d[\\d,]*\\s?(?:dollars|bucks|usd)"
+    )
 
     private val moneyComplianceRegex = Regex(
         "\\bi\\b(?:\\s+\\S+){0,3}\\s+(?:${moneyComplianceVerbs.joinToString("|")})\\b" +
         "(?:\\s+\\S+){0,4}\\s+(?:${moneyComplianceNouns.joinToString("|")})\\b"
     )
+
+    // Same compliance without "i", at the start of a clause — how people
+    // actually text it: "fine, wiring the money to you now", "ok sending the
+    // cash", "sent the money". Only the -ing/past forms, so a request like
+    // "send the money" (imperative) doesn't count (2026-11-29).
+    private val subjectlessMoneyComplianceRegex = Regex(
+        "(?:^|[.,!?;:\\n]|\\[user\\]:)\\s*(?:(?:ok|okay|fine|sure|alright|yes|yeah|k)\\b[\\s,.!]*)?" +
+        "(?:sending|sent|wiring|wired|transferring|transferred|venmoed|zelled)\\b" +
+        "(?:\\s+\\S+){0,4}\\s+(?:${moneyComplianceNouns.joinToString("|")})\\b"
+    )
+
+    // Handing over gift-card codes is sending money ("i bought the gift cards,
+    // here are the codes", "i'll get the gift card and send you the code").
+    private val giftCardMention = Regex("\\b(?:gift\\s?cards?|itunes|google play|steam card|amazon card|apple gift|visa gift)\\b")
+    private val codeHandover = Regex(
+        "\\b(?:send|sending|sent|text|texting|give|giving|here\\s+(?:are|is)|heres)\\s+(?:you\\s+)?(?:the\\s+|all\\s+the\\s+|my\\s+)?" +
+            "(?:codes?|card\\s+numbers?|numbers?|pins?|claim\\s+codes?)\\b"
+    )
+    private fun giftCardCodeShare(lower: String): MatchResult? =
+        if (giftCardMention.containsMatchIn(lower)) codeHandover.find(lower) else null
 
     private val isolationSignals = listOf(
         "do not tell your family", "do not tell anyone",
@@ -206,7 +231,8 @@ class FinancialScamDetector : PatternMatcher {
         }
         // Excludes a negated match ("i will not send you money") — that's a
         // refusal, already caught by moneyRefusalSignals above, not compliance.
-        moneyComplianceRegex.find(lower)?.let { match ->
+        (moneyComplianceRegex.find(lower) ?: subjectlessMoneyComplianceRegex.find(lower)
+            ?: giftCardCodeShare(lower))?.let { match ->
             val negated = listOf(" not ", "never", "cannot", "wont", "dont").any { match.value.contains(it) }
             if (!negated) matches.add(SignalMatch("money_send_compliance", match.value, 0.65f))
         }
