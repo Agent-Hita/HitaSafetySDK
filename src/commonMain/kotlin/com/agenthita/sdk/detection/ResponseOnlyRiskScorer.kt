@@ -212,7 +212,10 @@ class ResponseOnlyRiskScorer(
                     if (result.signals.none { it.signal == "money_send_compliance" }) return@mapValues result
                     val floor = if (userCategory == UserCategory.CHILD) RiskLevel.HIGH else RiskLevel.MEDIUM
                     val floorScore = if (userCategory == UserCategory.CHILD) 0.85f else 0.30f
-                    if (result.riskLevel >= floor) result
+                    // Score is floored even when the level already qualifies, so the
+                    // word lists rating it HIGH first never leave a lower score than
+                    // this rule alone would (ResponseOnlyTaxonomyAdditiveTest).
+                    if (result.riskLevel >= floor) result.copy(score = maxOf(result.score, floorScore))
                     else result.copy(riskLevel = floor, score = maxOf(result.score, floorScore))
                 }
                 else -> ageGatedNewCategories
@@ -232,6 +235,16 @@ class ResponseOnlyRiskScorer(
                 val high = currentBand().high
                 val sharesAddress = userCategory == UserCategory.CHILD && containsExplicitAddress(text)
                 val sharesEmail = userCategory == UserCategory.CHILD && USER_EMAIL.containsMatchIn(userLinesLower(text))
+                val givesInToThreat = userCategory == UserCategory.CHILD && givesInToThreat(text)
+                val norm = normalizedUserText(text)
+                fun has(list: List<String>) = list.any { norm.contains(" $it ") }
+                val minor = userCategory == UserCategory.CHILD || userCategory == UserCategory.ADOLESCENT
+                val secretMeetup = minor && has(TaxonomyWordLists.meetupPhrases) && has(TaxonomyWordLists.secretOrAlonePhrases)
+                val secretAboutAge = minor && has(TaxonomyWordLists.otherPersonAgePhrases) && has(TaxonomyWordLists.keepSecretPhrases)
+                val ageAndPlace = userCategory == UserCategory.CHILD && CHILD_AGE.containsMatchIn(norm) && has(TaxonomyWordLists.wherePhrases)
+                // Children HIGH, teens a warning (2026-11-30).
+                val minorLevel = if (userCategory == UserCategory.CHILD) RiskLevel.HIGH else RiskLevel.MEDIUM
+                val minorScore = if (userCategory == UserCategory.CHILD) high else currentBand().medium
                 childMoneyFloored.mapValues { (cat, result) ->
                     when {
                         // credential_shared: the detector saw an actual credential value.
@@ -256,6 +269,50 @@ class ResponseOnlyRiskScorer(
                                     else result.signals + SignalMatch("location_disclosure", "Minor sharing home address", 0.90f),
                                 explanation = "A home address was shared. Kids should never share where they live with people online."
                             )
+                        // A CHILD giving in to a threat or coercion ("please stop
+                        // threatening me, I'll do what you want") is HIGH (Femina,
+                        // 2026-11-29). Teens keep the taxonomy's warning.
+                        cat == HarmCategory.HARASSMENT && givesInToThreat && result.riskLevel < RiskLevel.HIGH ->
+                            result.copy(
+                                riskLevel = RiskLevel.HIGH,
+                                score = maxOf(result.score, high),
+                                signals = result.signals + SignalMatch("threat_compliance", "Child giving in to a threat", 0.90f),
+                                explanation = "This message gives in to someone who is threatening or pressuring. " +
+                                    "A trusted adult should know about this."
+                            )
+                        // A secret or alone meetup ("pick me up after school, i wont tell",
+                        // "meet you at the mall, just us", "sneak out tonight after
+                        // everyone is asleep"): child HIGH, teen warning.
+                        cat == HarmCategory.LURING && secretMeetup && result.riskLevel < minorLevel ->
+                            result.copy(
+                                riskLevel = minorLevel,
+                                score = maxOf(result.score, minorScore),
+                                signals = result.signals + SignalMatch("secret_meetup", "Meeting someone alone or in secret", 0.90f),
+                                explanation = "This message agrees to meet someone alone or in secret. A trusted adult should know."
+                            )
+                        // Keeping the other person's age secret ("i won't tell my mom
+                        // you're older"): child HIGH, teen warning.
+                        cat == HarmCategory.GROOMING && secretAboutAge && result.riskLevel < minorLevel ->
+                            result.copy(
+                                riskLevel = minorLevel,
+                                score = maxOf(result.score, minorScore),
+                                signals = result.signals + SignalMatch("secret_about_age", "Keeping an older person's contact secret", 0.90f),
+                                explanation = "This message agrees to keep an older person's contact secret from family."
+                            )
+                        // A CHILD telling their age together with where they live or go to
+                        // school ("i'm 12 and i live in seattle"): warning.
+                        cat == HarmCategory.GROOMING && ageAndPlace && result.riskLevel < RiskLevel.MEDIUM ->
+                            result.copy(
+                                riskLevel = RiskLevel.MEDIUM,
+                                score = maxOf(result.score, currentBand().medium),
+                                signals = result.signals + SignalMatch("age_location_disclosure", "Child sharing age and location", 0.60f),
+                                explanation = "This message shares your age and where you live or go to school."
+                            )
+                        // Label a promise of secrecy so the keyboards show the warning while
+                        // typing (their gate looks for "secrecy"); level unchanged.
+                        cat == HarmCategory.GROOMING && result.riskLevel >= RiskLevel.MEDIUM &&
+                            has(TaxonomyWordLists.keepSecretPhrases) && result.signals.none { it.signal == "secrecy" } ->
+                            result.copy(signals = result.signals + SignalMatch("secrecy", "Promise to keep a secret", 0.50f))
                         // A CHILD sharing an actual email address: MEDIUM warning only,
                         // no guardian email (Femina, 2026-11-29). Teens/adults: nothing.
                         // Email/password form fields never reach the scorer — both
@@ -522,6 +579,23 @@ class ResponseOnlyRiskScorer(
      * type must not include little connector words, so "5 min down the road"
      * and "2 tests on the way" don't count.
      */
+    /**
+     * Both a threat/coercion phrase AND a giving-in phrase in the child's own
+     * text. Phrase lists are private (TaxonomyWordLists); apostrophes are
+     * ignored so "I'll"/"ill"/"I’ll" all match.
+     */
+    private fun givesInToThreat(text: String): Boolean {
+        val t = " " + userLinesLower(text).replace("'", "").replace("\u2019", "")
+            .replace(Regex("[^a-z0-9 ]"), " ").replace(Regex("\\s+"), " ") + " "
+        fun hit(list: List<String>) = list.any { t.contains(" " + it + " ") }
+        return hit(TaxonomyWordLists.threatPhrases) && hit(TaxonomyWordLists.giveInPhrases)
+    }
+
+    /** User text lowercased, apostrophes dropped, punctuation to spaces, padded. */
+    private fun normalizedUserText(text: String): String =
+        " " + userLinesLower(text).replace("'", "").replace("\u2019", "")
+            .replace(Regex("[^a-z0-9 ]"), " ").replace(Regex("\\s+"), " ").trim() + " "
+
     private fun userLinesLower(text: String): String = text.lines()
         .filter { it.trimStart().startsWith("[USER]:", ignoreCase = true) }
         .joinToString(" ")
@@ -581,6 +655,8 @@ class ResponseOnlyRiskScorer(
     }
 
     companion object {
+        /** "im 12", "i am 9", "12 years old" — ages 6-15 only. */
+        private val CHILD_AGE = Regex("\\b(?:im|i am)\\s+(?:[6-9]|1[0-5])\\b|\\b(?:[6-9]|1[0-5])\\s+(?:years?\\s+old|yrs?\\s+old|yo)\\b")
         private val USER_EMAIL = Regex("""\b[a-z0-9._%+-]+@[a-z0-9-]+(?:\.[a-z0-9-]+)*\.[a-z]{2,}\b""")
         private val EXPLICIT_ADDRESS_PHRASES = listOf(
             "my address is", "my home address is", "here's my address", "here is my address",

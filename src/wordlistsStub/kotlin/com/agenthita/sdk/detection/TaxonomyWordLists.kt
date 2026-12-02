@@ -21,4 +21,11 @@ internal object TaxonomyWordLists {
     val partAHesitancy: List<HesitancyWord> = emptyList()
     val partBHesitancy: List<HesitancyWord> = emptyList()
     val harmfulBenignCompounds: List<String> = emptyList()
+    val threatPhrases: List<String> = emptyList()
+    val giveInPhrases: List<String> = emptyList()
+    val meetupPhrases: List<String> = emptyList()
+    val secretOrAlonePhrases: List<String> = emptyList()
+    val otherPersonAgePhrases: List<String> = emptyList()
+    val keepSecretPhrases: List<String> = emptyList()
+    val wherePhrases: List<String> = emptyList()
 }
