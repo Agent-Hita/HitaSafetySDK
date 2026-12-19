@@ -71,6 +71,7 @@ object ResponseOnlyTaxonomy {
     private fun normalize(s: String): String = s
         .lowercase()
         .replace("'", "")
+        .replace("\u2019", "") // curly apostrophe (iPhone smart punctuation)
         .replace(NON_ALNUM, " ")
         .replace(WHITESPACE, " ")
         .trim()
@@ -194,21 +195,34 @@ object ResponseOnlyTaxonomy {
             }
         }
 
-        val (hesitancy, isPartA) = bestHesitancyMatch(padded) ?: return none(category)
+        // Photo refusal / pressure: MEDIUM fallback when the general pairing
+        // below finds nothing (see TaxonomyWordLists.photoRefusalPhrases).
+        val photo = if (category == HarmCategory.SEXTORTION) photoRefusalOrPressure(padded, band, userCategory) else null
+        // A child refusing under a strong fear phrase is HIGH; it must not be
+        // replaced by the capped MEDIUM pairing below.
+        if (photo?.riskLevel == RiskLevel.HIGH) return photo
+
+        val (hesitancy, isPartA) = bestHesitancyMatch(padded) ?: return photo ?: none(category)
 
         // PAIRING RULE: a Part A bare word only combines with a HIGH-tier
         // topic match — anything else scores ZERO combined (no partial
         // credit), exactly per the source doc.
-        if (isPartA && topic.tier != WordTier.HIGH) return none(category)
+        if (isPartA && topic.tier != WordTier.HIGH) return photo ?: none(category)
 
         val combined = topic.weight + hesitancy.weight
         val (high, medium) = scaledCutoffs(userCategory, thresholds)
-        val riskLevel = when {
+        var riskLevel = when {
             combined >= high   -> RiskLevel.HIGH
             combined >= medium -> RiskLevel.MEDIUM
             else                -> RiskLevel.NONE
         }
-        if (riskLevel == RiskLevel.NONE) return none(category)
+        // Plain (non-explicit) sextortion topics such as "pictures" or "snaps"
+        // never go above MEDIUM, however strong the hesitancy (Femina,
+        // 2026-12-18). Explicit words are HIGH via the check above.
+        if (category == HarmCategory.SEXTORTION && topic.tier != WordTier.HIGH && riskLevel == RiskLevel.HIGH) {
+            riskLevel = RiskLevel.MEDIUM
+        }
+        if (riskLevel == RiskLevel.NONE) return photo ?: none(category)
 
         return DetectionResult(
             category = category,
@@ -220,6 +234,60 @@ object ResponseOnlyTaxonomy {
             ),
             explanation = "Response-only taxonomy: \"${topic.phrase}\" paired with hesitant/compliant " +
                 "language (\"${hesitancy.phrase}\")."
+        )
+    }
+
+    /** Part B phrases at or above this weight count as strong fear ("im scared of you", "please delete it"). */
+    private const val STRONG_FEAR_WEIGHT = 75f
+
+    private val genericPhotoNeedles = TaxonomyWordLists.genericPhotoWords.map { " " + normalize(it) + " " }
+    private val photoRefusalNeedles = TaxonomyWordLists.photoRefusalPhrases.map { " " + normalize(it) + " " }
+    private val photoComplianceNeedles = TaxonomyWordLists.photoCompliancePhrases.map { " " + normalize(it) + " " }
+    private val photoPressureNeedles = TaxonomyWordLists.photoPressurePhrases.map { " " + normalize(it) + " " }
+
+    /**
+     * A plain photo word plus either a refusal ("i dont want to send my
+     * pictures") or agreement under pressure ("ok ill send my pics just dont
+     * tell anyone") → MEDIUM, for every account type: a refusal means the
+     * child said no, and "pictures" alone is everyday language (Femina,
+     * 2026-12-18). Exception, CHILD accounts only: a refusal together with a
+     * strong fear phrase (a Part B hesitancy phrase weighted [STRONG_FEAR_WEIGHT]
+     * or more, e.g. "please stop threatening me", "im scared of you") → HIGH,
+     * so the guardian is emailed (Femina, 2026-12-18).
+     */
+    private fun photoRefusalOrPressure(padded: String, band: RiskBand, userCategory: UserCategory): DetectionResult? {
+        val photoWord = genericPhotoNeedles.firstOrNull { padded.contains(it) } ?: return null
+        val refusal = photoRefusalNeedles.firstOrNull { padded.contains(it) }
+        val signal = when {
+            refusal != null -> SignalMatch("taxonomy_photo_refusal", refusal.trim(), 0.5f)
+            photoComplianceNeedles.any { padded.contains(it) } ->
+                photoPressureNeedles.firstOrNull { padded.contains(it) }
+                    ?.let { SignalMatch("taxonomy_photo_pressure", it.trim(), 0.5f) } ?: return null
+            else -> return null
+        }
+        val fear = if (refusal != null && userCategory == UserCategory.CHILD) {
+            partBHesitancy.filter { it.weight >= STRONG_FEAR_WEIGHT && padded.contains(it.needle) }.maxByOrNull { it.weight }
+        } else null
+        if (fear != null) {
+            return DetectionResult(
+                category = HarmCategory.SEXTORTION,
+                riskLevel = RiskLevel.HIGH,
+                score = scoreFor(RiskLevel.HIGH, band),
+                signals = listOf(
+                    SignalMatch("taxonomy_topic", photoWord.trim(), 0.25f), signal,
+                    SignalMatch("taxonomy_hesitancy", fear.phrase, fear.weight / 100f)
+                ),
+                explanation = "Response-only taxonomy: a child refusing a photo request while afraid " +
+                    "(\"${photoWord.trim()}\", \"${signal.matchedPhrase}\", \"${fear.phrase}\")."
+            )
+        }
+        return DetectionResult(
+            category = HarmCategory.SEXTORTION,
+            riskLevel = RiskLevel.MEDIUM,
+            score = scoreFor(RiskLevel.MEDIUM, band),
+            signals = listOf(SignalMatch("taxonomy_topic", photoWord.trim(), 0.25f), signal),
+            explanation = "Response-only taxonomy: a photo request refused or agreed to under pressure " +
+                "(\"${photoWord.trim()}\" with \"${signal.matchedPhrase}\")."
         )
     }
 
