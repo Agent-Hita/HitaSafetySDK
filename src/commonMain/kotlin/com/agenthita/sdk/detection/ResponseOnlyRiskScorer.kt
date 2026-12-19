@@ -77,8 +77,15 @@ class ResponseOnlyRiskScorer(
      * pass here; this scorer only ever reasons about one side of a
      * conversation, structurally, not by omission.
      */
-    fun score(message: String, context: List<String> = emptyList()): List<DetectionResult> {
-        if (message.isBlank() || message.length < 10) return emptyList()
+    /**
+     * [minLength]: messages shorter than this are not scored. The default (10)
+     * suits live checks while typing, where it saves work on every keystroke.
+     * A message that was actually sent must always be checked, whatever its
+     * length: callers pass 1 for after-send checks (Femina, 2026-12-18 —
+     * "free porn" warned while typing but was skipped after Go).
+     */
+    fun score(message: String, context: List<String> = emptyList(), minLength: Int = LIVE_MIN_LENGTH): List<DetectionResult> {
+        if (message.isBlank() || message.length < minLength) return emptyList()
 
         @Suppress("NAME_SHADOWING")
         val text = keepNewest("[USER]: $message", MAX_INPUT_LENGTH)
@@ -336,7 +343,11 @@ class ResponseOnlyRiskScorer(
             else                    -> null
         }
         val classifierResult: Pair<HarmCategory, RiskLevel>? = if (classifier.isLoaded) {
-            classifier.classify(text, context, ageHint)
+            // Web links are shown to the AI model as "[link]": their random-looking
+            // characters made Apple's on-device model call "one more please :
+            // https://www.instagram.com/reel/..." dangerous content (Femina,
+            // 2026-12-18). The word rules above still see the full text.
+            classifier.classify(maskLinks(text), context.map(::maskLinks), ageHint)
         } else {
             null
         }
@@ -655,6 +666,16 @@ class ResponseOnlyRiskScorer(
     }
 
     companion object {
+        private val LINK = Regex("""(?i)\b(?:https?://|www\.)\S+""")
+
+        /** Replaces web links (http://, https://, www.) with "[link]" for the AI model only. */
+        fun maskLinks(text: String): String = text.replace(LINK, "[link]")
+
+        /** Minimum length for live (while-typing) checks; see [score]. */
+        const val LIVE_MIN_LENGTH = 10
+        /** After-send checks score every non-blank message. */
+        const val SENT_MIN_LENGTH = 1
+
         /** "im 12", "i am 9", "12 years old" — ages 6-15 only. */
         private val CHILD_AGE = Regex("\\b(?:im|i am)\\s+(?:[6-9]|1[0-5])\\b|\\b(?:[6-9]|1[0-5])\\s+(?:years?\\s+old|yrs?\\s+old|yo)\\b")
         private val USER_EMAIL = Regex("""\b[a-z0-9._%+-]+@[a-z0-9-]+(?:\.[a-z0-9-]+)*\.[a-z]{2,}\b""")

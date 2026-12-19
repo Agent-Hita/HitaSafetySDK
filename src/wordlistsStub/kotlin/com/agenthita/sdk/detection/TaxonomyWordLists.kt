@@ -28,4 +28,8 @@ internal object TaxonomyWordLists {
     val otherPersonAgePhrases: List<String> = emptyList()
     val keepSecretPhrases: List<String> = emptyList()
     val wherePhrases: List<String> = emptyList()
+    val genericPhotoWords: List<String> = emptyList()
+    val photoRefusalPhrases: List<String> = emptyList()
+    val photoCompliancePhrases: List<String> = emptyList()
+    val photoPressurePhrases: List<String> = emptyList()
 }
