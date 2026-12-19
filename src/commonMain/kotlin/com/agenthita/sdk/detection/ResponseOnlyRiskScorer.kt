@@ -343,11 +343,13 @@ class ResponseOnlyRiskScorer(
             else                    -> null
         }
         val classifierResult: Pair<HarmCategory, RiskLevel>? = if (classifier.isLoaded) {
-            // Web links are shown to the AI model as "[link]": their random-looking
-            // characters made Apple's on-device model call "one more please :
-            // https://www.instagram.com/reel/..." dangerous content (Femina,
-            // 2026-12-18). The word rules above still see the full text.
-            classifier.classify(maskLinks(text), context.map(::maskLinks), ageHint)
+            // Web links are removed before the AI model reads the message: they
+            // made Apple's on-device model call an Instagram reel request
+            // dangerous content, then sextortion (Femina, 2026-12-18/19). The
+            // word rules above still see the full text.
+            // A message that was only a link has nothing left for the AI to read.
+            maskLinks(text).takeIf { it.removePrefix("[USER]:").isNotBlank() }
+                ?.let { classifier.classify(it, context.map(::maskLinks), ageHint) }
         } else {
             null
         }
@@ -666,10 +668,16 @@ class ResponseOnlyRiskScorer(
     }
 
     companion object {
-        private val LINK = Regex("""(?i)\b(?:https?://|www\.)\S+""")
+        private val LINK = Regex("""(?i)\b(?:https?://(?:www\.)?|www\.)([a-z0-9-]+(?:\.[a-z0-9-]+)+)\S*""")
 
-        /** Replaces web links (http://, https://, www.) with "[link]" for the AI model only. */
-        fun maskLinks(text: String): String = text.replace(LINK, "[link]")
+        private val SPACES = Regex("""[ \t]{2,}""")
+
+        /**
+         * Removes web links (http://, https://, www.) entirely, for the AI model
+         * only. Both "[link]" and "[instagram.com link]" still made Apple's model
+         * read "one more please : <link>" as a photo request (Femina, 2026-12-19).
+         */
+        fun maskLinks(text: String): String = text.replace(LINK, "").replace(SPACES, " ").trim()
 
         /** Minimum length for live (while-typing) checks; see [score]. */
         const val LIVE_MIN_LENGTH = 10
