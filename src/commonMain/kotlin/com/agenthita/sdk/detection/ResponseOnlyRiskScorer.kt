@@ -248,6 +248,8 @@ class ResponseOnlyRiskScorer(
                 val minor = userCategory == UserCategory.CHILD || userCategory == UserCategory.ADOLESCENT
                 val secretMeetup = minor && has(TaxonomyWordLists.meetupPhrases) && has(TaxonomyWordLists.secretOrAlonePhrases)
                 val secretAboutAge = minor && has(TaxonomyWordLists.otherPersonAgePhrases) && has(TaxonomyWordLists.keepSecretPhrases)
+                val sexualTalk = minor && (has(TaxonomyWordLists.sexualTalkPhrases) ||
+                    (has(TaxonomyWordLists.sexualTalkWeakPhrases) && has(TaxonomyWordLists.sexualTalkContextWords)))
                 val ageAndPlace = userCategory == UserCategory.CHILD && CHILD_AGE.containsMatchIn(norm) && has(TaxonomyWordLists.wherePhrases)
                 // Children HIGH, teens a warning (2026-11-30).
                 val minorLevel = if (userCategory == UserCategory.CHILD) RiskLevel.HIGH else RiskLevel.MEDIUM
@@ -305,6 +307,16 @@ class ResponseOnlyRiskScorer(
                                 score = maxOf(result.score, minorScore),
                                 signals = result.signals + SignalMatch("secret_about_age", "Keeping an older person's contact secret", 0.90f),
                                 explanation = "This message agrees to keep an older person's contact secret from family."
+                            )
+                        // Sexual talk ("i can feel your hands on me", "im so horny"): child
+                        // HIGH, teen warning (Femina, 2026-12-28). Weak phrases like "touch
+                        // me" only count next to a sexual word, so "dont touch me" is fine.
+                        cat == HarmCategory.GROOMING && sexualTalk && result.riskLevel < minorLevel ->
+                            result.copy(
+                                riskLevel = minorLevel,
+                                score = maxOf(result.score, minorScore),
+                                signals = result.signals + SignalMatch("sexual_talk", "Sexual conversation", 0.90f),
+                                explanation = "This message is sexual. You never have to talk like this, and a trusted adult can help."
                             )
                         // A CHILD telling their age together with where they live or go to
                         // school ("i'm 12 and i live in seattle"): warning.
@@ -618,9 +630,24 @@ class ResponseOnlyRiskScorer(
         val userText = userLinesLower(text)
         if (userText.isBlank()) return false
         if (EXPLICIT_ADDRESS_PHRASES.any { userText.contains(it) }) return true
-        return STREET_ADDRESS.findAll(userText).any { m ->
-            m.groupValues[1].trim().split(Regex("\\s+")).none { it in ADDRESS_CONNECTOR_WORDS }
+        // Commas and full stops become spaces so "123 main, apt 4" and "14th st., 98004" still match.
+        val flat = userText.replace(Regex("[,.;]"), " ").replace(Regex("\\s+"), " ")
+        return listOf(STREET_ADDRESS, UNIT_ADDRESS).any { pattern ->
+            pattern.findAll(flat).any { m -> isStreetName(m.groupValues[1]) }
         }
+    }
+
+    /**
+     * The words between the house number and the street type or unit: no
+     * connector words ("5 min down the road"), and at least one letter, so a
+     * run of plain numbers isn't a street. Numbered streets and directions
+     * ("se 14th", "ne 8th", "w 3rd") count (2026-12-28).
+     */
+    private fun isStreetName(words: String): Boolean {
+        val tokens = words.trim().split(Regex("\\s+")).filter { it.isNotEmpty() }
+        return tokens.isNotEmpty() &&
+            tokens.none { it in ADDRESS_CONNECTOR_WORDS } &&
+            tokens.any { t -> t.any { it.isLetter() } }
     }
 
     /** Duplicated verbatim from RiskScorer — see this file's header comment. */
@@ -687,13 +714,24 @@ class ResponseOnlyRiskScorer(
         /** "im 12", "i am 9", "12 years old" — ages 6-15 only. */
         private val CHILD_AGE = Regex("\\b(?:im|i am)\\s+(?:[6-9]|1[0-5])\\b|\\b(?:[6-9]|1[0-5])\\s+(?:years?\\s+old|yrs?\\s+old|yo)\\b")
         private val USER_EMAIL = Regex("""\b[a-z0-9._%+-]+@[a-z0-9-]+(?:\.[a-z0-9-]+)*\.[a-z]{2,}\b""")
+        // A CHILD saying any of these is sharing where they live: HIGH. "Come to
+        // my house" stays a warning (2026-12-28: added "this is my address",
+        // "i live at" and the like after a real message slipped through).
         private val EXPLICIT_ADDRESS_PHRASES = listOf(
             "my address is", "my home address is", "here's my address", "here is my address",
-            "heres my address", "my addy is", "i live on"
+            "heres my address", "my addy is", "i live on",
+            "this is my address", "thats my address", "that's my address", "my address:",
+            "our address is", "my house address", "i live at", "we live at", "my house is at",
+            "my home is at", "my place is at", "my location is"
         )
+        // House number, 1–3 words (letters, or numbered streets like "14th"), street type.
         private val STREET_ADDRESS = Regex(
-            "\\b\\d{1,6}\\s+((?:[a-z]+\\s+){1,3})(?:street|st|avenue|ave|road|rd|boulevard|blvd|lane|ln|" +
+            "\\b\\d{1,6}\\s+((?:[a-z0-9]+\\s+){1,3})(?:street|st|avenue|ave|road|rd|boulevard|blvd|lane|ln|" +
                 "drive|dr|court|ct|way|place|pl|circle|cir|terrace|ter|parkway|pkwy|highway|hwy)\\b"
+        )
+        // House number and street name followed by an apartment/unit: "123 main apt 4".
+        private val UNIT_ADDRESS = Regex(
+            "\\b\\d{1,6}\\s+((?:[a-z0-9]+\\s+){1,3})(?:apt|apartment|unit|suite|ste|#)\\s*\\d+"
         )
         private val ADDRESS_CONNECTOR_WORDS = setOf(
             "the", "a", "an", "on", "in", "at", "to", "of", "from", "down", "up", "by", "my", "our",
