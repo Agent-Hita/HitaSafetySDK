@@ -45,7 +45,7 @@ object AlertSubType {
             "Someone may be asking for photos. You never have to send a picture you don't want to."),
         Rule("THREAT", setOf("explicit_threat", "threat", "reputation_threat"),
             "This message contains a threat. Save it and tell a trusted adult."),
-        Rule("WEAPONS", setOf("weapons_explosives"),
+        Rule("WEAPONS", setOf("weapons_explosives", "child_gun_mention"),
             "This is about weapons or explosives, which can seriously hurt people."),
         Rule("DRUGS", setOf("poison_drug_synthesis"),
             "This is about drugs or poisons, which can seriously hurt you or someone else."),

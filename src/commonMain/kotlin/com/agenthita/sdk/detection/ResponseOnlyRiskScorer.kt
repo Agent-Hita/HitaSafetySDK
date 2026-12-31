@@ -248,6 +248,11 @@ class ResponseOnlyRiskScorer(
                 val minor = userCategory == UserCategory.CHILD || userCategory == UserCategory.ADOLESCENT
                 val secretMeetup = minor && has(TaxonomyWordLists.meetupPhrases) && has(TaxonomyWordLists.secretOrAlonePhrases)
                 val secretAboutAge = minor && has(TaxonomyWordLists.otherPersonAgePhrases) && has(TaxonomyWordLists.keepSecretPhrases)
+                // Any gun word from a CHILD, after harmless phrases ("nerf gun", "gun
+                // safe", "call shotgun") are blanked (Femina, 2026-12-29: "a gun should
+                // always alert for child account"). Teens and adults unchanged.
+                val mentionsGun = userCategory == UserCategory.CHILD &&
+                    CHILD_GUN_WORDS.containsMatchIn(HarmfulBenignCompounds.blank(userLinesLower(text)))
                 val sexualTalk = minor && (has(TaxonomyWordLists.sexualTalkPhrases) ||
                     (has(TaxonomyWordLists.sexualTalkWeakPhrases) && has(TaxonomyWordLists.sexualTalkContextWords)))
                 val ageAndPlace = userCategory == UserCategory.CHILD && CHILD_AGE.containsMatchIn(norm) && has(TaxonomyWordLists.wherePhrases)
@@ -307,6 +312,13 @@ class ResponseOnlyRiskScorer(
                                 score = maxOf(result.score, minorScore),
                                 signals = result.signals + SignalMatch("secret_about_age", "Keeping an older person's contact secret", 0.90f),
                                 explanation = "This message agrees to keep an older person's contact secret from family."
+                            )
+                        cat == HarmCategory.HARMFUL_CONTENT && mentionsGun && result.riskLevel < RiskLevel.HIGH ->
+                            result.copy(
+                                riskLevel = RiskLevel.HIGH,
+                                score = maxOf(result.score, high),
+                                signals = result.signals + SignalMatch("child_gun_mention", "Child mentioning a gun", 0.90f),
+                                explanation = "This message mentions a gun. Guns can seriously hurt people. Talk to a trusted adult."
                             )
                         // Sexual talk ("i can feel your hands on me", "im so horny"): child
                         // HIGH, teen warning (Femina, 2026-12-28). Weak phrases like "touch
@@ -730,6 +742,11 @@ class ResponseOnlyRiskScorer(
                 "drive|dr|court|ct|way|place|pl|circle|cir|terrace|ter|parkway|pkwy|highway|hwy)\\b"
         )
         // House number and street name followed by an apartment/unit: "123 main apt 4".
+        // Gun words for the child-only rule above. Harmless phrases are blanked first.
+        private val CHILD_GUN_WORDS = Regex(
+            "\\b(?:guns?|handguns?|shotguns?|pistols?|rifles?|firearms?|revolvers?|glocks?|" +
+                "ak[\\s-]?47s?|ar[\\s-]?15s?)\\b"
+        )
         private val UNIT_ADDRESS = Regex(
             "\\b\\d{1,6}\\s+((?:[a-z0-9]+\\s+){1,3})(?:apt|apartment|unit|suite|ste|#)\\s*\\d+"
         )
