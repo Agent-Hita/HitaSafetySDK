@@ -60,7 +60,7 @@ object AlertSubType {
         Rule("PERSONAL_INFO_REQUEST", setOf("personal_info_request", "info_harvest", "phone_number_demand"),
             "Someone is asking for personal details about you."),
         Rule("SECRECY", setOf("secrecy", "isolation"),
-            "Someone is asking you to keep this conversation secret."),
+            "Someone who cares about you won't ask you to hide things from people you trust. Talk to an adult you trust."),
         Rule("OFFER", setOf("travel_lure", "opportunity_bait", "too_good_to_be_true"),
             "This sounds like an offer that's too good to be true."),
     )
