@@ -360,6 +360,35 @@ class ResponseOnlyRiskScorer(
                 }
             }
 
+        // Secrecy and isolation on the child's own side (Femina, 2026-12-31): keeping
+        // secrets from family, deleting chats, cover stories, "only you understand me",
+        // dropping friends because the other person said so. Applied as its own pass so it
+        // only ever raises GROOMING and never replaces another rule's result.
+        //  - CHILD: HIGH (guardian email) for two different signs in one message, or for
+        //    "only you understand me" / "I don't need anyone else but you" on its own;
+        //    one sign is a warning.
+        //  - ADOLESCENT: a warning, never an email from this rule.
+        // One message at a time; no text is kept to link messages. Moving to another
+        // app only counts next to another sign.
+        val isolationFloored: Map<HarmCategory, DetectionResult> =
+            if (userCategory != UserCategory.CHILD && userCategory != UserCategory.ADOLESCENT) minorDisclosureFloored
+            else {
+                val level = isolationLevel(normalizedUserText(text), userCategory)
+                if (level == RiskLevel.NONE) minorDisclosureFloored
+                else minorDisclosureFloored.mapValues { (cat, result) ->
+                    if (cat != HarmCategory.GROOMING) return@mapValues result
+                    val isolationSignal = SignalMatch("secrecy", "Keeping secrets from family or pulling away from people they trust", 0.80f)
+                    val withSignal = if (isolationSignal in result.signals) result.signals else result.signals + isolationSignal
+                    if (result.riskLevel >= level) result.copy(signals = withSignal)
+                    else result.copy(
+                        riskLevel = level,
+                        score = maxOf(result.score, if (level == RiskLevel.HIGH) currentBand().high else currentBand().medium),
+                        signals = withSignal,
+                        explanation = "This message hides something from family or pulls away from people who care about you."
+                    )
+                }
+            }
+
         // Layer 2: single classifier multi-class inference — identical to RiskScorer.
         val ageHint: String? = when (userCategory) {
             UserCategory.CHILD      -> "child under 13 years old; being a child does NOT by itself make a message suspicious — ordinary messages about school, activities, hobbies, games, schedules, or caretaking (e.g. mentioning a sport, a plan, or a time) are normal and NOT evidence of grooming or any other harm on their own. Only flag if the message itself contains a specific coercive demand (secrecy, images, money, credentials) or expresses fear/distress in response to pressure — not merely because a shared activity or interest is mentioned"
@@ -384,10 +413,10 @@ class ResponseOnlyRiskScorer(
         // ("no [CONTACT] line = suspicious") never applies — it would just
         // discard every non-HARASSMENT classifier verdict, always.
         val merged: Map<HarmCategory, DetectionResult> = if (classifierResult == null) {
-            minorDisclosureFloored
+            isolationFloored
         } else {
             val (classifierCat, classifierSeverity) = classifierResult
-            minorDisclosureFloored.mapValues { (cat, result) ->
+            isolationFloored.mapValues { (cat, result) ->
                 if (cat != classifierCat) return@mapValues result
                 mergeClassifierResult(result, classifierSeverity)
             }
@@ -535,7 +564,12 @@ class ResponseOnlyRiskScorer(
             // genuine HIGH read for a child is worse than the classifier's
             // occasional false positive. NOT extended to ADOLESCENT or
             // VULNERABLE_ADULT — scoped to CHILD only, deliberately.
-            userCategory == UserCategory.CHILD && ruleLevel != RiskLevel.HIGH && classifierSeverity == RiskLevel.HIGH ->
+            // Extended to ADOLESCENT on 2026-12-31 (Femina): "for a child's account if AI
+            // determines it is high risk we should still keep it as high ... the same for teen
+            // account as well". Adults keep the MEDIUM cap below, so an AI-only result never
+            // emails an adult's guardian.
+            (userCategory == UserCategory.CHILD || userCategory == UserCategory.ADOLESCENT) &&
+                ruleLevel != RiskLevel.HIGH && classifierSeverity == RiskLevel.HIGH ->
                 ruleResult.copy(
                     riskLevel   = RiskLevel.HIGH,
                     score       = maxOf(ruleResult.score, 0.85f),
@@ -554,7 +588,8 @@ class ResponseOnlyRiskScorer(
             // HIGH via the ruleLevel==LOW/MEDIUM branches further below for
             // every category but CHILD; placed before those branches so it
             // takes precedence.
-            userCategory != UserCategory.CHILD && ruleLevel != RiskLevel.HIGH && classifierSeverity == RiskLevel.HIGH ->
+            userCategory != UserCategory.CHILD && userCategory != UserCategory.ADOLESCENT &&
+                ruleLevel != RiskLevel.HIGH && classifierSeverity == RiskLevel.HIGH ->
                 ruleResult.copy(
                     riskLevel   = RiskLevel.MEDIUM,
                     score       = maxOf(ruleResult.score, 0.65f),
@@ -587,9 +622,21 @@ class ResponseOnlyRiskScorer(
         }
     }
 
-    /** Returns the single highest-risk result from a scored set. */
+    /**
+     * The single result to warn and alert about: the highest level first; at the same level a
+     * result a word rule backs beats one only the on-device AI backs; then the higher score.
+     * Before 2026-12-31 this was the highest score alone, so an AI HIGH in another category
+     * could beat a rule HIGH, and the alert then went out as AI-only and the guardian email
+     * was held back (found on a real iPhone). Femina: the rule wins.
+     */
     fun highestRisk(results: List<DetectionResult>): DetectionResult? =
-        results.maxByOrNull { it.score }
+        results.maxWithOrNull(
+            compareBy<DetectionResult>({ it.riskLevel.ordinal }, { if (isRuleBacked(it)) 1 else 0 }, { it.score })
+        )
+
+    /** True when at least one signal came from the word rules, not only the on-device AI. */
+    fun isRuleBacked(result: DetectionResult): Boolean =
+        result.signals.any { it.signal !in AI_SIGNALS }
 
     /** Duplicated verbatim from RiskScorer — see this file's header comment. */
     private fun userSharesBareCode(text: String): Boolean {
@@ -629,6 +676,28 @@ class ResponseOnlyRiskScorer(
     }
 
     /** User text lowercased, apostrophes dropped, punctuation to spaces, padded. */
+    /**
+     * The secrecy/isolation level for the child's normalized text (see the pass in
+     * [score]): NONE, MEDIUM or HIGH. [norm] is padded with spaces at both ends.
+     */
+    private fun isolationLevel(norm: String, userCategory: UserCategory): RiskLevel {
+        fun has(list: List<String>) = list.any { norm.contains(" $it ") }
+        val harmlessSecret = has(TaxonomyWordLists.isolationHarmlessSecretWords)
+        val onlyYou = has(TaxonomyWordLists.childOnlyYouPhrases)
+        val signs = listOf(
+            !harmlessSecret && has(TaxonomyWordLists.isolationSecretPhrases),
+            !harmlessSecret && has(TaxonomyWordLists.isolationHideFromParentPhrases),
+            has(TaxonomyWordLists.isolationDeleteChatsPhrases),
+            has(TaxonomyWordLists.isolationCoverStoryPhrases),
+            onlyYou || has(TaxonomyWordLists.isolationLikeYouPhrases),
+            has(TaxonomyWordLists.isolationDropPeoplePhrases) && has(TaxonomyWordLists.isolationBecauseYouSaidPhrases),
+        ).count { it }
+        if (signs == 0) return RiskLevel.NONE
+        val movesApps = has(TaxonomyWordLists.isolationAppPhrases)
+        val child = userCategory == UserCategory.CHILD
+        return if (child && (onlyYou || signs + (if (movesApps) 1 else 0) >= 2)) RiskLevel.HIGH else RiskLevel.MEDIUM
+    }
+
     private fun normalizedUserText(text: String): String =
         " " + userLinesLower(text).replace("'", "").replace("\u2019", "")
             .replace(Regex("[^a-z0-9 ]"), " ").replace(Regex("\\s+"), " ").trim() + " "
@@ -707,6 +776,8 @@ class ResponseOnlyRiskScorer(
     }
 
     companion object {
+        /** Signals the on-device AI adds; every other signal comes from a word rule. */
+        val AI_SIGNALS = setOf("ai_analysis", "ai_context_pattern")
         private val LINK = Regex("""(?i)\b(?:https?://(?:www\.)?|www\.)([a-z0-9-]+(?:\.[a-z0-9-]+)+)\S*""")
 
         private val SPACES = Regex("""[ \t]{2,}""")
