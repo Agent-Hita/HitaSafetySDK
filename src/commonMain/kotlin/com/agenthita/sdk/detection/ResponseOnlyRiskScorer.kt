@@ -564,7 +564,12 @@ class ResponseOnlyRiskScorer(
             // genuine HIGH read for a child is worse than the classifier's
             // occasional false positive. NOT extended to ADOLESCENT or
             // VULNERABLE_ADULT — scoped to CHILD only, deliberately.
-            userCategory == UserCategory.CHILD && ruleLevel != RiskLevel.HIGH && classifierSeverity == RiskLevel.HIGH ->
+            // Extended to ADOLESCENT on 2026-12-31 (Femina): "for a child's account if AI
+            // determines it is high risk we should still keep it as high ... the same for teen
+            // account as well". Adults keep the MEDIUM cap below, so an AI-only result never
+            // emails an adult's guardian.
+            (userCategory == UserCategory.CHILD || userCategory == UserCategory.ADOLESCENT) &&
+                ruleLevel != RiskLevel.HIGH && classifierSeverity == RiskLevel.HIGH ->
                 ruleResult.copy(
                     riskLevel   = RiskLevel.HIGH,
                     score       = maxOf(ruleResult.score, 0.85f),
@@ -583,7 +588,8 @@ class ResponseOnlyRiskScorer(
             // HIGH via the ruleLevel==LOW/MEDIUM branches further below for
             // every category but CHILD; placed before those branches so it
             // takes precedence.
-            userCategory != UserCategory.CHILD && ruleLevel != RiskLevel.HIGH && classifierSeverity == RiskLevel.HIGH ->
+            userCategory != UserCategory.CHILD && userCategory != UserCategory.ADOLESCENT &&
+                ruleLevel != RiskLevel.HIGH && classifierSeverity == RiskLevel.HIGH ->
                 ruleResult.copy(
                     riskLevel   = RiskLevel.MEDIUM,
                     score       = maxOf(ruleResult.score, 0.65f),
@@ -616,9 +622,21 @@ class ResponseOnlyRiskScorer(
         }
     }
 
-    /** Returns the single highest-risk result from a scored set. */
+    /**
+     * The single result to warn and alert about: the highest level first; at the same level a
+     * result a word rule backs beats one only the on-device AI backs; then the higher score.
+     * Before 2026-12-31 this was the highest score alone, so an AI HIGH in another category
+     * could beat a rule HIGH, and the alert then went out as AI-only and the guardian email
+     * was held back (found on a real iPhone). Femina: the rule wins.
+     */
     fun highestRisk(results: List<DetectionResult>): DetectionResult? =
-        results.maxByOrNull { it.score }
+        results.maxWithOrNull(
+            compareBy<DetectionResult>({ it.riskLevel.ordinal }, { if (isRuleBacked(it)) 1 else 0 }, { it.score })
+        )
+
+    /** True when at least one signal came from the word rules, not only the on-device AI. */
+    fun isRuleBacked(result: DetectionResult): Boolean =
+        result.signals.any { it.signal !in AI_SIGNALS }
 
     /** Duplicated verbatim from RiskScorer — see this file's header comment. */
     private fun userSharesBareCode(text: String): Boolean {
@@ -758,6 +776,8 @@ class ResponseOnlyRiskScorer(
     }
 
     companion object {
+        /** Signals the on-device AI adds; every other signal comes from a word rule. */
+        val AI_SIGNALS = setOf("ai_analysis", "ai_context_pattern")
         private val LINK = Regex("""(?i)\b(?:https?://(?:www\.)?|www\.)([a-z0-9-]+(?:\.[a-z0-9-]+)+)\S*""")
 
         private val SPACES = Regex("""[ \t]{2,}""")
